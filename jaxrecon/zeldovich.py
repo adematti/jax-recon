@@ -14,6 +14,27 @@ def kernel_gaussian(mattrs: MeshAttrs, smoothing_radius=15.):
 
 
 @jax.jit
+def smooth_mesh(mesh: RealMeshField | ComplexMeshField, smoothing_radius: float=15.):
+    """Gaussian-smooth a mesh.
+
+    Parameters
+    ----------
+    mesh : RealMeshField | ComplexMeshField
+        Input mesh.
+    smoothing_radius : float, default=15.
+        Gaussian smoothing radius in mesh units.
+
+    Returns
+    -------
+    mesh : RealMeshField
+        Smoothed mesh.
+    """
+    if not isinstance(mesh, ComplexMeshField):
+        mesh = mesh.r2c()
+    return (mesh * kernel_gaussian(mesh.attrs, smoothing_radius=smoothing_radius)).c2r()
+
+
+@jax.jit
 def estimate_mesh_delta(mesh_data: RealMeshField | ComplexMeshField, mesh_randoms: RealMeshField | ComplexMeshField=None, threshold_randoms: float | jax.Array=None, smoothing_radius: float=15.):
     """Estimate density contrast mesh from data and randoms meshes.
 
@@ -33,24 +54,15 @@ def estimate_mesh_delta(mesh_data: RealMeshField | ComplexMeshField, mesh_random
     mesh_delta : RealMeshField
         Density contrast mesh.
     """
-    mattrs = mesh_data.attrs
-
     def _2r(mesh):
         if not isinstance(mesh, RealMeshField):
             mesh = mesh.c2r()
         return mesh
 
-    def _2c(mesh):
-        if not isinstance(mesh, ComplexMeshField):
-            mesh = mesh.r2c()
-        return mesh
-
-    kernel = 1.
     if smoothing_radius is not None:
-        kernel = kernel_gaussian(mattrs, smoothing_radius=smoothing_radius)
-        mesh_data = (_2c(mesh_data) * kernel).c2r()
+        mesh_data = smooth_mesh(mesh_data, smoothing_radius=smoothing_radius)
         if mesh_randoms is not None:
-            mesh_randoms = (_2c(mesh_randoms) * kernel).c2r()
+            mesh_randoms = smooth_mesh(mesh_randoms, smoothing_radius=smoothing_radius)
 
     mesh_data = _2r(mesh_data)
     if mesh_randoms is not None:
@@ -106,14 +118,20 @@ def estimate_particle_delta(fkp: ParticleField | FKPField, resampler: str='cic',
     if isinstance(fkp, FKPField):
         data, randoms = fkp.data, fkp.randoms
     kw = dict(resampler=resampler, compensate=False, interlacing=0, halo_add=halo_add)
-    mesh_data = data.paint(**kw, out='complex')
+    # Each mesh is smoothed in its own call, before the next one is painted: smoothing both in estimate_mesh_delta holds
+    # both complex meshes and the FFT buffers of both at once (4 complex meshes of temporaries per device, out of memory at 1440^3 on 80 GB)
+    mesh_data = data.paint(**kw, out='real')
+    if smoothing_radius is not None:
+        mesh_data = smooth_mesh(mesh_data, smoothing_radius=smoothing_radius)
     del data
     if randoms is not None:
-        mesh_randoms = randoms.paint(**kw, out='complex')
+        mesh_randoms = randoms.paint(**kw, out='real')
+        if smoothing_radius is not None:
+            mesh_randoms = smooth_mesh(mesh_randoms, smoothing_radius=smoothing_radius)
         threshold_randoms = _get_threshold_randoms(randoms, threshold_randoms=threshold_randoms)
     else:
         threshold_randoms, mesh_randoms = None, None
-    return estimate_mesh_delta(mesh_data, mesh_randoms=mesh_randoms, threshold_randoms=threshold_randoms, smoothing_radius=smoothing_radius)
+    return estimate_mesh_delta(mesh_data, mesh_randoms=mesh_randoms, threshold_randoms=threshold_randoms, smoothing_radius=None)
 
 
 def _get_los_vector(los: str | np.ndarray, ndim=3):

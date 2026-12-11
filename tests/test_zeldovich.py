@@ -14,7 +14,7 @@ def get_random_catalog(mattrs, size=100000, seed=42):
     particles = generate_uniform_particles(mattrs, size, seed=seed, exchange=False)
     def sample(key, shape):
         return jax.random.uniform(key, shape, dtype=mattrs.dtype)
-    weights = create_sharded_random(sample, seed, shape=particles.size, out_specs=0)
+    weights = create_sharded_random(sample, seed, shape=particles.size, out_specs=jax.sharding.PartitionSpec(mattrs.sharding_mesh.axis_names,))
     return particles.clone(weights=weights)
 
 
