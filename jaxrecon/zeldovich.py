@@ -159,6 +159,11 @@ def _format_positions(positions: jax.Array | ParticleField):
     return positions
 
 
+def _is_nyquist(index, size):
+    """Whether the modes of (signed) ``index`` along an axis of ``size`` cells are on its Nyquist plane, stored as +size / 2 or -size / 2 depending on the axis."""
+    return (size % 2 == 0) & (jnp.abs(index) == size // 2)
+
+
 class BaseReconstruction(object):
 
     def __init__(self, delta: RealMeshField | ParticleField | FKPField, growth_rate: float | Callable=0., bias: float | Callable=1., los: str | np.ndarray=None, **kwargs):
@@ -175,7 +180,7 @@ class BaseReconstruction(object):
         """Return growth rate."""
         if callable(self._growth_rate):
             if distance is None:
-                distance = sum(xx**2 for xx in self.mattrs.xcoords())**0.5
+                distance = sum(xx**2 for xx in self.mattrs.xcoords(sparse=True))**0.5
             return jnp.asarray(self._growth_rate(distance))
         return jnp.asarray(self._growth_rate)
 
@@ -183,7 +188,7 @@ class BaseReconstruction(object):
         """Return bias."""
         if callable(self._bias):
             if distance is None:
-                distance = sum(xx**2 for xx in self.mattrs.xcoords())**0.5
+                distance = sum(xx**2 for xx in self.mattrs.xcoords(sparse=True))**0.5
             return jnp.asarray(self._bias(distance))
         return jnp.asarray(self._bias)
 
@@ -303,7 +308,7 @@ class PlaneParallelFFTReconstruction(BaseReconstruction):
             mesh_psi = 1j * kvec[axis] / k2 / (1. + beta * mu2) * mesh_delta
             # i = N / 2 is pure complex, we can remove it safely
             # ... and we have to, because it is turned to real when hermitian symmetry is assumed?
-            if self.mattrs.is_hermitian: mesh_psi *= ivec[axis] != self.mattrs.meshsize[axis] // 2
+            if self.mattrs.is_hermitian: mesh_psi *= ~_is_nyquist(ivec[axis], self.mattrs.meshsize[axis])
             mesh_psis.append(mesh_psi.c2r())
             del mesh_psi
         self.mesh_psi = mesh_psis
@@ -351,7 +356,7 @@ class IterativeFFTReconstruction(BaseReconstruction):
             mesh_psi = 1j * kvec[axis] * mesh_delta_k2
             # i = N / 2 is pure complex, we can remove it safely
             # ... and we have to, because it is turned to real when hermitian symmetry is assumed?
-            if self.mattrs.is_hermitian: mesh_psi *= ivec[axis] != self.mattrs.meshsize[axis] // 2
+            if self.mattrs.is_hermitian: mesh_psi *= ~_is_nyquist(ivec[axis], self.mattrs.meshsize[axis])
             mesh_psis.append(mesh_psi.c2r())
         self.mesh_psi = mesh_psis
 
@@ -392,15 +397,16 @@ class IterativeFFTReconstruction(BaseReconstruction):
             #x2 = sum(xx**2 for xx in xvec)
 
             def _compute_disp_deriv(mesh_delta_real, ij):
+                (kveci, kvecj) = (jax.lax.select_n(axis, *self.mattrs.kcoords(sparse=False)) for axis in ij)
                 mask = 1.
                 if self.mattrs.is_hermitian:
                     vec = self.mattrs.kcoords(kind='index', sparse=False)
                     (iveci, ivecj) = (jax.lax.select_n(axis, *vec) for axis in ij)
                     meshsize = tuple(jax.lax.select_n(axis, *self.mattrs.meshsize) for axis in ij)
-                    mask = (iveci != meshsize[0] // 2) & (ivecj != meshsize[1] // 2)
-                    mask |= (iveci == meshsize[0] // 2) & (ivecj == meshsize[1] // 2)
-                vec = self.mattrs.kcoords(sparse=False)
-                (kveci, kvecj) = (jax.lax.select_n(axis, *vec) for axis in ij)
+                    nyquisti, nyquistj = _is_nyquist(iveci, meshsize[0]), _is_nyquist(ivecj, meshsize[1])
+                    # a single factor on its Nyquist plane makes the product odd: no real part; with both, they are of same sign
+                    mask = nyquisti == nyquistj
+                    kveci, kvecj = jnp.where(nyquisti, jnp.abs(kveci), kveci), jnp.where(nyquistj, jnp.abs(kvecj), kvecj)
                 disp_deriv = mask * mesh_delta_k2 * (kveci * kvecj) # delta_k already divided by k^{2}
                 factor = (1. + (ij[0] != ij[1])) * beta  # we have j >= i and double-count j > i to account for j < i
                 if init:
@@ -409,7 +415,9 @@ class IterativeFFTReconstruction(BaseReconstruction):
                 # Remove RSD part
                 vec = self.mattrs.xcoords(sparse=False)
                 (xveci, xvecj) = [jax.lax.select_n(axis, *vec) for axis in ij]
-                mesh_delta_real -= factor * disp_deriv.c2r() * (xveci * xvecj) / sum(xx**2 for xx in vec)
+                distance2 = sum(xx**2 for xx in vec)
+                distance2 = jnp.where(distance2 == 0., 1., distance2)  # observer on a node of the mesh
+                mesh_delta_real -= factor * disp_deriv.c2r() * (xveci * xvecj) / distance2
                 return mesh_delta_real, ij
 
             mesh_delta_real = jax.lax.scan(_compute_disp_deriv, init=self.mesh_delta, xs=ij)[0]
@@ -473,7 +481,7 @@ class IterativeFFTParticleReconstruction(BaseReconstruction):
                 shifts.append(data_rec.positions[..., axis] * 0.)
                 continue
             mesh_psi = 1j * kvec[axis] * mesh_delta_k2
-            if self.mattrs.is_hermitian: mesh_psi *= ivec[axis] != self.mattrs.meshsize[axis] // 2
+            if self.mattrs.is_hermitian: mesh_psi *= ~_is_nyquist(ivec[axis], self.mattrs.meshsize[axis])
             mesh_psi = mesh_psi.c2r()
             # Reading shifts at reconstructed data real-space positions
             shifts.append(mesh_psi.read(data_rec.positions, **self._kw_resampler))
